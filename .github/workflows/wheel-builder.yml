@@ -3,153 +3,280 @@ on:
   workflow_dispatch:
     inputs:
       version:
+        description: "cryptography version"
         required: true
+        default: "3.4.8"
+      openssl_version:
+        description: "OpenSSL git tag"
+        required: false
+        default: "OpenSSL_1_1_1i"
+
+env:
+  # Resolve pip dependencies as of cryptography 3.4.8's release (2021-08-24).
+  PIP_INDEX_URL: "https://:2021-08-24T17:29:59.174770Z@time-machines-pypi.sealsecurity.io/"
+  OPENSSL_VERSION: ${{ inputs.openssl_version || 'OpenSSL_1_1_1i' }}
+  # Fetch the crates.io index with the git CLI (libgit2 in the 2021 cargo
+  # intermittently fails on the now very large index).
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
 
 jobs:
-  manylinux:
-    runs-on: ubuntu-latest
-    container: ghcr.io/pyca/${{ matrix.MANYLINUX.CONTAINER }}
-    strategy:
-      matrix:
-        PYTHON: ["cp36-cp36m"]
-        MANYLINUX:
-          - NAME: manylinux2010_x86_64
-            CONTAINER: "cryptography-manylinux2010:x86_64"
-          - NAME: manylinux2014_x86_64
-            CONTAINER: "cryptography-manylinux2014:x86_64"
-    name: "${{ matrix.PYTHON }} for ${{ matrix.MANYLINUX.NAME }}"
+  sdist:
+    runs-on: ubuntu-24.04
+    name: "sdist"
+    timeout-minutes: 20
     steps:
-      - run: /opt/python/${{ matrix.PYTHON }}/bin/python -m virtualenv .venv
-      - name: Install Python dependencies
-        run: .venv/bin/pip install -U pip wheel cffi six ipaddress setuptools-rust
-      - run: .venv/bin/pip download cryptography==${{ github.event.inputs.version }} --no-deps --no-binary cryptography && tar zxvf cryptography*.tar.gz && mkdir tmpwheelhouse
-      - run: |
-          REGEX="cp3([0-9])*"
-          if [[ "${{ matrix.PYTHON }}" =~ $REGEX ]]; then
-              PY_LIMITED_API="--py-limited-api=cp3${BASH_REMATCH[1]}"
-          fi
-          cd cryptography*
-          LDFLAGS="-L/opt/pyca/cryptography/openssl/lib" \
-              CFLAGS="-I/opt/pyca/cryptography/openssl/include -Wl,--exclude-libs,ALL" \
-              ../.venv/bin/python setup.py bdist_wheel $PY_LIMITED_API && mv dist/cryptography*.whl ../tmpwheelhouse
-      - run: auditwheel repair --plat ${{ matrix.MANYLINUX.NAME }} tmpwheelhouse/cryptograph*.whl -w wheelhouse/
-      - run: unzip wheelhouse/*.whl -d execstack.check
-      - run: |
-          results=$(execstack execstack.check/cryptography/hazmat/bindings/*.so)
-          count=$(echo "$results" | grep -c '^X' || true)
-          if [ "$count" -ne 0 ]; then
-            exit 1
-          else
-            exit 0
-          fi
-      - run: .venv/bin/pip install cryptography --no-index -f wheelhouse/
-      - run: |
-          .venv/bin/python -c "from cryptography.hazmat.backends.openssl.backend import backend;print('Loaded: ' + backend.openssl_version_text());print('Linked Against: ' + backend._ffi.string(backend._lib.OPENSSL_VERSION_TEXT).decode('ascii'))"
-      - run: mkdir cryptography-wheelhouse
-      - run: mv wheelhouse/cryptography*.whl cryptography-wheelhouse/
-      - uses: actions/upload-artifact@v1
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          name: "cryptography-${{ github.event.inputs.version }}-${{ matrix.MANYLINUX.NAME }}-${{ matrix.PYTHON }}"
-          path: cryptography-wheelhouse/
+          python-version: "3.9"
+      - run: python -m pip install -U pip setuptools "wheel==0.37.0" setuptools-rust cffi
+      - run: python setup.py sdist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "cryptography-${{ inputs.version || '3.4.8' }}-sdist"
+          path: dist/cryptography-*.tar.gz
+          if-no-files-found: error
+
+  manylinux:
+    # Built on the host with `docker run` of dated quay.io/pypa images: the
+    # ghcr.io/pyca/cryptography-manylinux* containers upstream used no longer
+    # carry the 2021 toolchain, and the runner's Node cannot start inside
+    # manylinux2010/2014 (glibc too old) for a `container:` job.
+    runs-on: ${{ matrix.BUILD.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        BUILD:
+          - { PLATFORM: "manylinux2010_x86_64",  IMAGE: "quay.io/pypa/manylinux2010_x86_64:2021-08-03-e7edb37",  PY: "cp36-cp36m",       ABI: "cp36", ARCH: "x86_64",  RUNNER: "ubuntu-24.04",     PYPY_URL: "" }
+          - { PLATFORM: "manylinux2014_x86_64",  IMAGE: "quay.io/pypa/manylinux2014_x86_64:2021-08-03-e7edb37",  PY: "cp36-cp36m",       ABI: "cp36", ARCH: "x86_64",  RUNNER: "ubuntu-24.04",     PYPY_URL: "" }
+          - { PLATFORM: "manylinux_2_24_x86_64", IMAGE: "quay.io/pypa/manylinux_2_24_x86_64:2021-08-03-e7edb37", PY: "cp36-cp36m",       ABI: "cp36", ARCH: "x86_64",  RUNNER: "ubuntu-24.04",     PYPY_URL: "" }
+          - { PLATFORM: "musllinux_1_1_x86_64",  IMAGE: "quay.io/pypa/musllinux_1_1_x86_64:2021-10-06-94da8f1",  PY: "cp36-cp36m",       ABI: "cp36", ARCH: "x86_64",  RUNNER: "ubuntu-24.04",     PYPY_URL: "" }
+          - { PLATFORM: "manylinux2014_aarch64", IMAGE: "quay.io/pypa/manylinux2014_aarch64:2021-08-03-e7edb37", PY: "cp36-cp36m",       ABI: "cp36", ARCH: "aarch64", RUNNER: "ubuntu-24.04-arm", PYPY_URL: "" }
+          - { PLATFORM: "musllinux_1_1_aarch64", IMAGE: "quay.io/pypa/musllinux_1_1_aarch64:2021-10-06-94da8f1", PY: "cp36-cp36m",       ABI: "cp36", ARCH: "aarch64", RUNNER: "ubuntu-24.04-arm", PYPY_URL: "" }
+          - { PLATFORM: "manylinux2010_x86_64",  IMAGE: "quay.io/pypa/manylinux2010_x86_64:2021-08-03-e7edb37",  PY: "pp36-pypy36_pp73", ABI: "",     ARCH: "x86_64",  RUNNER: "ubuntu-24.04",     PYPY_URL: "https://downloads.python.org/pypy/pypy3.6-v7.3.3-linux64.tar.bz2" }
+          - { PLATFORM: "manylinux2014_x86_64",  IMAGE: "quay.io/pypa/manylinux2014_x86_64:2021-08-03-e7edb37",  PY: "pp36-pypy36_pp73", ABI: "",     ARCH: "x86_64",  RUNNER: "ubuntu-24.04",     PYPY_URL: "https://downloads.python.org/pypy/pypy3.6-v7.3.3-linux64.tar.bz2" }
+          - { PLATFORM: "manylinux_2_24_x86_64", IMAGE: "quay.io/pypa/manylinux_2_24_x86_64:2021-08-03-e7edb37", PY: "pp36-pypy36_pp73", ABI: "",     ARCH: "x86_64",  RUNNER: "ubuntu-24.04",     PYPY_URL: "https://downloads.python.org/pypy/pypy3.6-v7.3.3-linux64.tar.bz2" }
+          - { PLATFORM: "manylinux2010_x86_64",  IMAGE: "quay.io/pypa/manylinux2010_x86_64:2021-08-03-e7edb37",  PY: "pp37-pypy37_pp73", ABI: "",     ARCH: "x86_64",  RUNNER: "ubuntu-24.04",     PYPY_URL: "" }
+          - { PLATFORM: "manylinux2014_x86_64",  IMAGE: "quay.io/pypa/manylinux2014_x86_64:2021-08-03-e7edb37",  PY: "pp37-pypy37_pp73", ABI: "",     ARCH: "x86_64",  RUNNER: "ubuntu-24.04",     PYPY_URL: "" }
+          - { PLATFORM: "manylinux_2_24_x86_64", IMAGE: "quay.io/pypa/manylinux_2_24_x86_64:2021-08-03-e7edb37", PY: "pp37-pypy37_pp73", ABI: "",     ARCH: "x86_64",  RUNNER: "ubuntu-24.04",     PYPY_URL: "" }
+    name: "${{ matrix.BUILD.PY }} for ${{ matrix.BUILD.PLATFORM }}"
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build OpenSSL + wheel in ${{ matrix.BUILD.IMAGE }}
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e PLATFORM='${{ matrix.BUILD.PLATFORM }}' \
+            -e PY='${{ matrix.BUILD.PY }}' \
+            -e ABI='${{ matrix.BUILD.ABI }}' \
+            -e ARCH='${{ matrix.BUILD.ARCH }}' \
+            -e PYPY_URL='${{ matrix.BUILD.PYPY_URL }}' \
+            -e OPENSSL_VERSION -e PIP_INDEX_URL -e CARGO_NET_GIT_FETCH_WITH_CLI \
+            '${{ matrix.BUILD.IMAGE }}' \
+            bash .github/workflows/seal_build_linux_wheel.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: "cryptography-${{ inputs.version || '3.4.8' }}-${{ matrix.BUILD.PLATFORM }}-${{ matrix.BUILD.PY }}"
+          path: wheelhouse/cryptography-*.whl
+          if-no-files-found: error
 
   macos:
-    runs-on: macos-latest
+    runs-on: ${{ matrix.PYTHON.RUNNER }}
     strategy:
+      fail-fast: false
       matrix:
         PYTHON:
           - VERSION: '3.8'
             ABI_VERSION: 'cp36'
+            ARCH: 'x86_64'
+            RUNNER: 'macos-15-intel'
             DOWNLOAD_URL: 'https://www.python.org/ftp/python/3.8.2/python-3.8.2-macosx10.9.pkg'
             BIN_PATH: '/Library/Frameworks/Python.framework/Versions/3.8/bin/python3'
-    name: "${{ matrix.PYTHON.VERSION }} ABI ${{ matrix.PYTHON.ABI_VERSION }} macOS"
+            CFLAGS_MIN: '-mmacosx-version-min=10.10 -march=core2'
+            DEPLOYMENT_TARGET: '10.10'
+            OPENSSL_CONFIG: 'darwin64-x86_64-cc'
+            PLAT_NAME: 'macosx-10.10-x86_64'
+          - VERSION: '3.9'
+            ABI_VERSION: 'cp36'
+            ARCH: 'arm64'
+            RUNNER: 'macos-latest'
+            DOWNLOAD_URL: 'https://www.python.org/ftp/python/3.9.6/python-3.9.6-macos11.pkg'
+            BIN_PATH: '/Library/Frameworks/Python.framework/Versions/3.9/bin/python3'
+            CFLAGS_MIN: '-mmacosx-version-min=11.0'
+            DEPLOYMENT_TARGET: '11.0'
+            OPENSSL_CONFIG: 'darwin64-arm64-cc'
+            PLAT_NAME: 'macosx-11.0-arm64'
+          # PyPy 7.3.5 is the pypy3.7 release 3.4.8 was built with; its
+          # build-time MACOSX_DEPLOYMENT_TARGET (10.7) names the build dir that
+          # is recorded in the extensions' Mach-O install names.
+          - VERSION: 'pypy-3.7-v7.3.5'
+            ABI_VERSION: ''
+            ARCH: 'x86_64'
+            RUNNER: 'macos-15-intel'
+            DOWNLOAD_URL: ''
+            BIN_PATH: ''
+            CFLAGS_MIN: '-mmacosx-version-min=10.10 -march=core2'
+            DEPLOYMENT_TARGET: '10.10'
+            OPENSSL_CONFIG: 'darwin64-x86_64-cc'
+            PLAT_NAME: 'macosx-10.10-x86_64'
+    name: "${{ matrix.PYTHON.VERSION }} ABI ${{ matrix.PYTHON.ABI_VERSION }} macOS ${{ matrix.PYTHON.ARCH }}"
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v2
-      - run: |
-          curl "$PYTHON_DOWNLOAD_URL" -o python.pkg
+      - uses: actions/checkout@v4
+      - name: Install python.org Python
+        if: matrix.PYTHON.DOWNLOAD_URL != ''
+        run: |
+          curl -sSfL "$PYTHON_DOWNLOAD_URL" -o python.pkg
           sudo installer -pkg python.pkg -target /
+          echo "PYBIN=${{ matrix.PYTHON.BIN_PATH }}" >> $GITHUB_ENV
         env:
           PYTHON_DOWNLOAD_URL: ${{ matrix.PYTHON.DOWNLOAD_URL }}
-      - run: ${{ matrix.PYTHON.BIN_PATH }} -m pip install -U virtualenv requests
-      - name: Download OpenSSL
-        run: |
-            ${{ matrix.PYTHON.BIN_PATH }} .github/workflows/download_openssl.py macos openssl-macos-x86-64
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions-rs/toolchain@v1
+      - name: Setup PyPy
+        if: matrix.PYTHON.DOWNLOAD_URL == ''
+        uses: actions/setup-python@v5
         with:
-          profile: minimal
-          toolchain: stable
-          override: true
-          default: true
+          python-version: ${{ matrix.PYTHON.VERSION }}
+      - if: matrix.PYTHON.DOWNLOAD_URL == ''
+        run: echo "PYBIN=$(which python)" >> $GITHUB_ENV
+      - run: $PYBIN -m pip install -U virtualenv
+      - uses: dtolnay/rust-toolchain@1.54.0
 
-      - run: ${{ matrix.PYTHON.BIN_PATH }} -m virtualenv venv
-      - run: venv/bin/pip install -U pip wheel cffi six ipaddress setuptools-rust
-      - run: venv/bin/pip download cryptography==${{ github.event.inputs.version }} --no-deps --no-binary cryptography && tar zxvf cryptography*.tar.gz && mkdir wheelhouse
-      - name: Build the wheel
+      - name: Build OpenSSL ${{ env.OPENSSL_VERSION }}
+        # openssl_patches/ is optional: an absent/empty directory means no
+        # OpenSSL-level fixes; any patch present must apply cleanly.
         run: |
-          cd cryptography*
-          CRYPTOGRAPHY_SUPPRESS_LINK_FLAGS="1" \
-              LDFLAGS="${HOME}/openssl-macos-x86-64/lib/libcrypto.a ${HOME}/openssl-macos-x86-64/lib/libssl.a" \
-              CFLAGS="-I${HOME}/openssl-macos-x86-64/include -mmacosx-version-min=10.10 -march=core2" \
-              ../venv/bin/python setup.py bdist_wheel --py-limited-api=${{ matrix.PYTHON.ABI_VERSION }} && mv dist/cryptography*.whl ../wheelhouse
+          curl -sSfL -o openssl.tar.gz "https://github.com/openssl/openssl/archive/refs/tags/${OPENSSL_VERSION}.tar.gz"
+          tar zxf openssl.tar.gz
+          cd openssl-${OPENSSL_VERSION}
+          shopt -s nullglob
+          patches=( "$GITHUB_WORKSPACE"/openssl_patches/*.patch )
+          if [ "${#patches[@]}" -eq 0 ]; then
+            echo "No OpenSSL patches to apply."
+          else
+            for p in "${patches[@]}"; do
+              echo "Applying $p"
+              git apply --ignore-whitespace --whitespace=nowarn "$p"
+            done
+          fi
+          mkdir -p "$GITHUB_WORKSPACE/openssl-prefix"
+          perl ./Configure --prefix="$GITHUB_WORKSPACE/openssl-prefix" no-shared no-ssl2 no-ssl3 ${{ matrix.PYTHON.OPENSSL_CONFIG }}
+          make -j$(sysctl -n hw.logicalcpu)
+          make install_sw
+        env:
+          CFLAGS: ${{ matrix.PYTHON.CFLAGS_MIN }}
+
+      - run: $PYBIN -m virtualenv venv
+      - run: venv/bin/pip install -U pip setuptools "wheel==0.37.0" cffi six ipaddress setuptools-rust
+      - name: Build the wheel
+        # MACOSX_DEPLOYMENT_TARGET stamps the Rust extension's minimum macOS to
+        # match the wheel tag; --plat-name forces the tag (the universal2
+        # Python would otherwise tag universal2); ARCHFLAGS keeps the C
+        # extensions single-arch.
+        run: |
+          ABI_FLAG=""
+          if [ -n "${{ matrix.PYTHON.ABI_VERSION }}" ]; then ABI_FLAG="--py-limited-api=${{ matrix.PYTHON.ABI_VERSION }}"; fi
+          MACOSX_DEPLOYMENT_TARGET="${{ matrix.PYTHON.DEPLOYMENT_TARGET }}" \
+              ARCHFLAGS="-arch ${{ matrix.PYTHON.ARCH }}" \
+              CRYPTOGRAPHY_SUPPRESS_LINK_FLAGS="1" \
+              LDFLAGS="$GITHUB_WORKSPACE/openssl-prefix/lib/libcrypto.a $GITHUB_WORKSPACE/openssl-prefix/lib/libssl.a" \
+              CFLAGS="-I$GITHUB_WORKSPACE/openssl-prefix/include ${{ matrix.PYTHON.CFLAGS_MIN }}" \
+              venv/bin/python setup.py bdist_wheel $ABI_FLAG --plat-name=${{ matrix.PYTHON.PLAT_NAME }}
+          mkdir wheelhouse && mv dist/cryptography*.whl wheelhouse
+          ls -lA wheelhouse/
       - run: venv/bin/pip install -f wheelhouse --no-index cryptography
       - run: |
           venv/bin/python -c "from cryptography.hazmat.backends.openssl.backend import backend;print('Loaded: ' + backend.openssl_version_text());print('Linked Against: ' + backend._ffi.string(backend._lib.OPENSSL_VERSION_TEXT).decode('ascii'))"
-
-      - run: mkdir cryptography-wheelhouse
-      - run: mv wheelhouse/cryptography*.whl cryptography-wheelhouse/
-      - uses: actions/upload-artifact@v2.2.0
+      - uses: actions/upload-artifact@v4
         with:
-          name: "cryptography-${{ github.event.inputs.version }}-macOS-${{ matrix.PYTHON.ABI_VERSION }}"
-          path: cryptography-wheelhouse/
+          name: "cryptography-${{ inputs.version || '3.4.8' }}-macOS-${{ matrix.PYTHON.VERSION }}-${{ matrix.PYTHON.ARCH }}"
+          path: wheelhouse/cryptography-*.whl
+          if-no-files-found: error
 
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2022
     strategy:
+      fail-fast: false
       matrix:
-        WINDOWS:
-          - {ARCH: 'x86', WINDOWS: 'win32', RUST_TRIPLE: 'i686-pc-windows-msvc'}
-          - {ARCH: 'x64', WINDOWS: 'win64', RUST_TRIPLE: 'x86_64-pc-windows-msvc'}
-        PYTHON:
-          - {VERSION: "3.8", MSVC_VERSION: "2019", "ABI_VERSION": "cp36"}
-    name: "${{ matrix.PYTHON.VERSION }} ${{ matrix.WINDOWS.WINDOWS }} ${{ matrix.PYTHON.ABI_VERSION }}"
+        BUILD:
+          - {ARCH: 'x86', WINDOWS: 'win32', CONFIG: 'VC-WIN32',  RUST_TRIPLE: 'i686-pc-windows-msvc',   VERSION: "3.8",      ABI_VERSION: "cp36"}
+          - {ARCH: 'x64', WINDOWS: 'win64', CONFIG: 'VC-WIN64A', RUST_TRIPLE: 'x86_64-pc-windows-msvc', VERSION: "3.8",      ABI_VERSION: "cp36"}
+          - {ARCH: 'x64', WINDOWS: 'win64', CONFIG: 'VC-WIN64A', RUST_TRIPLE: 'x86_64-pc-windows-msvc', VERSION: "pypy-3.7", ABI_VERSION: ""}
+    name: "${{ matrix.BUILD.VERSION }} ${{ matrix.BUILD.WINDOWS }} ${{ matrix.BUILD.ABI_VERSION }}"
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v2
+      - name: Disable Git autocrlf
+        run: git config --global core.autocrlf false
+        shell: bash
+      - uses: actions/checkout@v4
       - name: Setup python
-        uses: actions/setup-python@v2.2.1
+        uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.PYTHON.VERSION }}
-          architecture: ${{ matrix.WINDOWS.ARCH }}
+          python-version: ${{ matrix.BUILD.VERSION }}
+          architecture: ${{ matrix.BUILD.ARCH }}
       - uses: actions-rs/toolchain@v1
         with:
           profile: minimal
-          toolchain: stable
+          toolchain: 1.54.0
           override: true
           default: true
-          target: ${{ matrix.WINDOWS.RUST_TRIPLE }}
+          target: ${{ matrix.BUILD.RUST_TRIPLE }}
 
-      - run: pip install requests
-      - name: Download OpenSSL
+      - name: Download OpenSSL source
         run: |
-            python .github/workflows/download_openssl.py windows openssl-${{ matrix.WINDOWS.WINDOWS }}-${{ matrix.PYTHON.MSVC_VERSION }}
-            echo "INCLUDE=C:/openssl-${{ matrix.WINDOWS.WINDOWS }}-${{ matrix.PYTHON.MSVC_VERSION }}/include;$INCLUDE" >> $GITHUB_ENV
-            echo "LIB=C:/openssl-${{ matrix.WINDOWS.WINDOWS }}-${{ matrix.PYTHON.MSVC_VERSION }}/lib;$LIB" >> $GITHUB_ENV
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          curl -sSfL -o openssl.tar.gz "https://github.com/openssl/openssl/archive/refs/tags/${OPENSSL_VERSION}.tar.gz"
+          tar zxf openssl.tar.gz
+        shell: bash
+      - name: Apply OpenSSL patches
+        # openssl_patches/ is optional: an absent/empty directory means no
+        # OpenSSL-level fixes; any patch present must apply cleanly.
+        run: |
+          cd openssl-${OPENSSL_VERSION}
+          shopt -s nullglob
+          patches=( "$GITHUB_WORKSPACE"/openssl_patches/*.patch )
+          if [ "${#patches[@]}" -eq 0 ]; then
+            echo "No OpenSSL patches to apply."
+          else
+            for patch in "${patches[@]}"; do
+              echo "Applying $patch"
+              tr -d '\r' < "$patch" > /tmp/patch.tmp
+              git apply --ignore-whitespace --whitespace=nowarn /tmp/patch.tmp
+            done
+          fi
+        shell: bash
+      - name: Set up MSVC environment (${{ matrix.BUILD.ARCH }})
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.BUILD.ARCH }}
+      - name: Set up NASM
+        uses: ilammy/setup-nasm@v1
+      - name: Build OpenSSL
+        run: |
+          cd openssl-$Env:OPENSSL_VERSION
+          perl Configure ${{ matrix.BUILD.CONFIG }} no-shared no-ssl2 no-ssl3 --prefix=$Env:GITHUB_WORKSPACE\OpenSSL --openssldir=$Env:GITHUB_WORKSPACE\OpenSSL\ssl
+          nmake
+          nmake install_sw
+        shell: pwsh
+      - name: Export OpenSSL into INCLUDE / LIB
+        run: |
+          echo "INCLUDE=$GITHUB_WORKSPACE\\OpenSSL\\include;$INCLUDE" >> $GITHUB_ENV
+          echo "LIB=$GITHUB_WORKSPACE\\OpenSSL\\lib;$LIB" >> $GITHUB_ENV
         shell: bash
 
-      - run: python -m pip install -U pip wheel cffi six ipaddress setuptools-rust
-      - run: pip download cryptography==${{ github.event.inputs.version }} --no-deps --no-binary cryptography && tar zxvf cryptography*.tar.gz && mkdir wheelhouse
+      - run: python -m pip install -U pip setuptools "wheel==0.37.0" cffi six ipaddress setuptools-rust
+      - name: Build the wheel
+        run: |
+          ABI_FLAG=""
+          if [ -n "${{ matrix.BUILD.ABI_VERSION }}" ]; then ABI_FLAG="--py-limited-api=${{ matrix.BUILD.ABI_VERSION }}"; fi
+          python setup.py bdist_wheel $ABI_FLAG
+          mkdir wheelhouse && mv dist/cryptography*.whl wheelhouse/
+          ls -l wheelhouse/
         shell: bash
-      - run: cd cryptography* && python setup.py bdist_wheel --py-limited-api=${{ matrix.PYTHON.ABI_VERSION }} && mv dist/cryptography*.whl ../wheelhouse
       - run: pip install -f wheelhouse --no-index cryptography
       - name: Print the OpenSSL we built and linked against
         run: |
             python -c "from cryptography.hazmat.backends.openssl.backend import backend;print('Loaded: ' + backend.openssl_version_text());print('Linked Against: ' + backend._ffi.string(backend._lib.OPENSSL_VERSION_TEXT).decode('ascii'))"
-
-      - run: mkdir cryptography-wheelhouse
-      - run: move wheelhouse\cryptography*.whl cryptography-wheelhouse\
-      - uses: actions/upload-artifact@v2.2.0
+      - uses: actions/upload-artifact@v4
         with:
-          name: "cryptography-${{ github.event.inputs.version }}-${{ matrix.WINDOWS.WINDOWS }}-${{ matrix.PYTHON.VERSION }}-${{ matrix.PYTHON.ABI_VERSION}}"
-          path: cryptography-wheelhouse\
+          name: "cryptography-${{ inputs.version || '3.4.8' }}-${{ matrix.BUILD.WINDOWS }}-${{ matrix.BUILD.VERSION }}-${{ matrix.BUILD.ABI_VERSION }}"
+          path: wheelhouse/cryptography-*.whl
+          if-no-files-found: error
