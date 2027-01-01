@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives.ciphers.algorithms import AES
 from cryptography.hazmat.primitives.ciphers.modes import CBC
 
 from ..primitives.fixtures_rsa import RSA_KEY_2048, RSA_KEY_512
+from ..primitives.test_dh import P_1536
 from ...doubles import (
     DummyAsymmetricPadding,
     DummyCipherAlgorithm,
@@ -765,3 +766,122 @@ class TestOpenSSLObj2Txt(object):
         )
         with pytest.raises(InternalError):
             parsed.extensions
+
+
+def _dh_check_limits_p_and_q():
+    """
+    DH_check() refuses an excessively large modulus p (CVE-2023-3446) and
+    skips the q checks when q is not smaller than p (CVE-2023-3817) once
+    both fixes are present: upstream OpenSSL 1.1.1v, 3.0.10 and 3.1.2, and
+    the OpenSSL 1.1.1i the wheels bundle, which is built with
+    openssl_patches/CVE-2023-3446.patch and
+    openssl_patches/CVE-2023-3817.patch.
+    """
+    if backend._lib.CRYPTOGRAPHY_IS_LIBRESSL:
+        return False
+    version = backend.openssl_version_number()
+    return (
+        version == 0x1010109F
+        or 0x1010116F <= version < 0x30000000
+        or 0x300000A0 <= version < 0x30100000
+        or version >= 0x30100020
+    )
+
+
+# DH_check() result flags from include/openssl/dh.h
+_DH_CHECK_P_NOT_PRIME = 0x01
+_DH_CHECK_INVALID_Q_VALUE = 0x20
+
+# One bit over OPENSSL_DH_CHECK_MAX_MODULUS_BITS (32768).
+_OVERSIZED_DH_MODULUS = (1 << 32768) + 1
+
+# A q far larger than any DH modulus (and than P_1536).
+_OVERSIZED_DH_Q = 1 << 100000
+
+
+def _dh_check(p, g, q=None):
+    parameters = dh.DHParameterNumbers(p, g, q).parameters(backend)
+    codes = backend._ffi.new("int[]", 1)
+    res = backend._lib.Cryptography_DH_check(parameters._dh_cdata, codes)
+    errors = backend._consume_errors_with_text()
+    return res, codes[0], errors
+
+
+def _has_modulus_too_large_error(errors):
+    return any(b"modulus too large" in err.reason_text for err in errors)
+
+
+class TestOpenSSLDHCheck(object):
+    """
+    CVE-2023-3446 / CVE-2023-3817 (GHSA-jm77-qphf-c4w8): DH_check() spent
+    excessive time checking DH keys or parameters with an oversized modulus
+    p or an oversized q, so checking attacker-supplied values could cause a
+    DoS.
+    """
+
+    def test_dh_check_valid_parameters_with_q(self):
+        res, codes, _ = _dh_check(P_1536, 2, (P_1536 - 1) // 2)
+        assert res == 1
+        assert codes == 0
+
+    def test_dh_check_still_checks_q_smaller_than_p(self):
+        res, codes, _ = _dh_check(P_1536, 2, 3)
+        assert res == 1
+        assert codes == (
+            backend._lib.DH_NOT_SUITABLE_GENERATOR | _DH_CHECK_INVALID_Q_VALUE
+        )
+
+    @pytest.mark.skipif(
+        not _dh_check_limits_p_and_q(),
+        reason="Requires OpenSSL with the CVE-2023-3446 fix",
+    )
+    @pytest.mark.parametrize(
+        "q", [None, (1 << 32768) - 1], ids=["no_q", "oversized_q"]
+    )
+    def test_dh_check_rejects_oversized_modulus(self, q):
+        res, codes, errors = _dh_check(_OVERSIZED_DH_MODULUS, 2, q)
+        assert res == 0
+        assert codes == _DH_CHECK_P_NOT_PRIME
+        assert _has_modulus_too_large_error(errors)
+
+    @pytest.mark.skipif(
+        not _dh_check_limits_p_and_q(),
+        reason="Requires OpenSSL with the CVE-2023-3446 fix",
+    )
+    def test_dh_parameters_supported_oversized_modulus(self):
+        with pytest.raises(InternalError) as exc_info:
+            backend.dh_parameters_supported(_OVERSIZED_DH_MODULUS, 2)
+        assert _has_modulus_too_large_error(exc_info.value.err_code)
+
+    @pytest.mark.skipif(
+        not _dh_check_limits_p_and_q(),
+        reason="Requires OpenSSL with the CVE-2023-3446 fix",
+    )
+    def test_dh_private_numbers_oversized_modulus(self):
+        parameter_numbers = dh.DHParameterNumbers(_OVERSIZED_DH_MODULUS, 2)
+        numbers = dh.DHPrivateNumbers(
+            2, dh.DHPublicNumbers(4, parameter_numbers)
+        )
+        with pytest.raises(InternalError) as exc_info:
+            numbers.private_key(backend)
+        assert _has_modulus_too_large_error(exc_info.value.err_code)
+
+    @pytest.mark.skipif(
+        not _dh_check_limits_p_and_q(),
+        reason="Requires OpenSSL with the CVE-2023-3817 fix",
+    )
+    @pytest.mark.parametrize(
+        "q", [P_1536, _OVERSIZED_DH_Q], ids=["q_equals_p", "oversized_q"]
+    )
+    def test_dh_check_skips_q_not_smaller_than_p(self, q):
+        res, codes, errors = _dh_check(P_1536, 2, q)
+        assert res == 1
+        assert codes == _DH_CHECK_INVALID_Q_VALUE
+        assert errors == []
+
+    @pytest.mark.skipif(
+        not _dh_check_limits_p_and_q(),
+        reason="Requires OpenSSL with the CVE-2023-3817 fix",
+    )
+    def test_dh_parameters_supported_oversized_q(self):
+        assert not backend.dh_parameters_supported(P_1536, 2, _OVERSIZED_DH_Q)
