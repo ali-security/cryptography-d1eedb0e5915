@@ -3,6 +3,7 @@
 # for complete details.
 
 
+import datetime
 import itertools
 import os
 import subprocess
@@ -15,7 +16,9 @@ from cryptography import x509
 from cryptography.exceptions import InternalError, _Reasons
 from cryptography.hazmat.backends.interfaces import DHBackend, RSABackend
 from cryptography.hazmat.backends.openssl.backend import Backend, backend
+from cryptography.hazmat.backends.openssl.decode_asn1 import _obj2txt
 from cryptography.hazmat.backends.openssl.ec import _sn_to_elliptic_curve
+from cryptography.hazmat.backends.openssl.encode_asn1 import _txt2obj_gc
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import dh, dsa, padding
 from cryptography.hazmat.primitives.ciphers import Cipher
@@ -681,3 +684,84 @@ class TestOpenSSLDHSerialization(object):
         )
         with pytest.raises(ValueError):
             loader_func(key_bytes, backend)
+
+
+def _obj2txt_limits_oid_size():
+    """
+    OBJ_obj2txt() refuses to translate an OBJECT IDENTIFIER whose encoding
+    is longer than 586 bytes once the CVE-2023-2650 fix is present: upstream
+    OpenSSL 1.1.1u, 3.0.9 and 3.1.1, and the OpenSSL 1.1.1i the wheels bundle,
+    which is built with openssl_patches/CVE-2023-2650.patch.
+    """
+    if backend._lib.CRYPTOGRAPHY_IS_LIBRESSL:
+        return False
+    version = backend.openssl_version_number()
+    return (
+        version == 0x1010109F
+        or 0x1010115F <= version < 0x30000000
+        or 0x30000090 <= version < 0x30100000
+        or version >= 0x30100010
+    )
+
+
+# 117 sub-identifiers of 2^32-1 (5 bytes each) after "1.2" (1 byte): exactly
+# the 586 byte OID size OBJ_obj2txt still translates.
+_LONGEST_TRANSLATED_OID = "1.2." + ".".join(["4294967295"] * 117)
+
+
+class TestOpenSSLObj2Txt(object):
+    """
+    CVE-2023-2650 / GHSA-5cpq-8wj7-hf2v: OBJ_obj2txt() used to spend O(n^2)
+    time translating gigantic OBJECT IDENTIFIER sub-identifiers.
+    """
+
+    def test_obj2txt_translates_586_byte_oid(self):
+        obj = _txt2obj_gc(backend, _LONGEST_TRANSLATED_OID)
+        assert _obj2txt(backend, obj) == _LONGEST_TRANSLATED_OID
+
+    @pytest.mark.skipif(
+        not _obj2txt_limits_oid_size(),
+        reason="Requires OpenSSL with the CVE-2023-2650 fix",
+    )
+    def test_obj2txt_rejects_587_byte_oid(self):
+        obj = _txt2obj_gc(backend, _LONGEST_TRANSLATED_OID + ".1")
+        buf = backend._ffi.new("char[]", 8192)
+        assert backend._lib.OBJ_obj2txt(buf, len(buf), obj, 1) == -1
+        assert backend._ffi.string(buf) == b""
+
+    @pytest.mark.skipif(
+        not _obj2txt_limits_oid_size(),
+        reason="Requires OpenSSL with the CVE-2023-2650 fix",
+    )
+    def test_obj2txt_rejects_gigantic_sub_identifier(self):
+        obj = _txt2obj_gc(backend, "1.2.3." + "9" * 2000)
+        assert backend._lib.OBJ_obj2txt(backend._ffi.NULL, 0, obj, 1) == -1
+
+    @pytest.mark.skipif(
+        not _obj2txt_limits_oid_size(),
+        reason="Requires OpenSSL with the CVE-2023-2650 fix",
+    )
+    def test_certificate_policy_with_gigantic_oid(self):
+        private_key = RSA_KEY_2048.private_key(backend)
+        name = x509.Name(
+            [x509.NameAttribute(x509.NameOID.COMMON_NAME, "CVE-2023-2650")]
+        )
+        policy = x509.PolicyInformation(
+            x509.ObjectIdentifier("1.2.3." + "9" * 2000), None
+        )
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(private_key.public_key())
+            .serial_number(1)
+            .not_valid_before(datetime.datetime(2020, 1, 1))
+            .not_valid_after(datetime.datetime(2030, 1, 1))
+            .add_extension(x509.CertificatePolicies([policy]), critical=False)
+            .sign(private_key, hashes.SHA256(), backend)
+        )
+        parsed = x509.load_der_x509_certificate(
+            cert.public_bytes(serialization.Encoding.DER), backend
+        )
+        with pytest.raises(InternalError):
+            parsed.extensions
