@@ -6,6 +6,8 @@
 import datetime
 import itertools
 import os
+import select
+import socket
 import subprocess
 import sys
 import textwrap
@@ -24,9 +26,11 @@ from cryptography.hazmat.primitives.asymmetric import dh, dsa, padding
 from cryptography.hazmat.primitives.ciphers import Cipher
 from cryptography.hazmat.primitives.ciphers.algorithms import AES
 from cryptography.hazmat.primitives.ciphers.modes import CBC
+from cryptography.hazmat.primitives.serialization import pkcs7
 
 from ..primitives.fixtures_rsa import RSA_KEY_2048, RSA_KEY_512
 from ..primitives.test_dh import P_1536
+from ..primitives.test_pkcs7 import _load_cert_key
 from ...doubles import (
     DummyAsymmetricPadding,
     DummyCipherAlgorithm,
@@ -885,3 +889,215 @@ class TestOpenSSLDHCheck(object):
     )
     def test_dh_parameters_supported_oversized_q(self):
         assert not backend.dh_parameters_supported(P_1536, 2, _OVERSIZED_DH_Q)
+
+
+def _pkcs7_verify_keeps_caller_indata():
+    """
+    PKCS7_verify() frees only the BIOs it set up itself, and never the
+    caller's indata BIO, once the CVE-2026-45447 fix is present: the OpenSSL
+    1.1.1i the wheels bundle is built with
+    openssl_patches/CVE-2026-45447.patch.
+    """
+    if backend._lib.CRYPTOGRAPHY_IS_LIBRESSL:
+        return False
+    return backend.openssl_version_number() == 0x1010109F
+
+
+# BIO_CLOSE from include/openssl/bio.h: BIO_free() closes the descriptor.
+_BIO_CLOSE = 0x01
+
+_PKCS7_CONTENT = b"CVE-2026-45447 detached content"
+
+
+def _der_read_tlv(der, offset):
+    """Return (tag, content start, content end) of the DER TLV at offset."""
+    tag = der[offset]
+    length = der[offset + 1]
+    offset += 2
+    if length & 0x80:
+        num_bytes = length & 0x7F
+        assert num_bytes != 0  # indefinite length is not DER
+        length = int.from_bytes(der[offset : offset + num_bytes], "big")
+        offset += num_bytes
+    return tag, offset, offset + length
+
+
+def _der_encode_tlv(tag, content):
+    length = len(content)
+    if length < 0x80:
+        return bytes([tag, length]) + content
+    encoded_length = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(encoded_length)]) + encoded_length + content
+
+
+def _empty_digest_algorithms(der):
+    """
+    Rewrite a DER PKCS#7 SignedData ContentInfo so that its digestAlgorithms
+    field is an empty SET. Every other field (the certificates and the
+    signerInfos with their signatures) is left untouched: digestAlgorithms is
+    not covered by any signature.
+    """
+    tag, content_start, _ = _der_read_tlv(der, 0)
+    assert tag == 0x30  # ContentInfo SEQUENCE
+    tag, _, oid_end = _der_read_tlv(der, content_start)
+    assert tag == 0x06  # contentType OBJECT IDENTIFIER (signedData)
+    tag, explicit_start, _ = _der_read_tlv(der, oid_end)
+    assert tag == 0xA0  # content [0] EXPLICIT
+    tag, signed_start, signed_end = _der_read_tlv(der, explicit_start)
+    assert tag == 0x30  # SignedData SEQUENCE
+    tag, _, version_end = _der_read_tlv(der, signed_start)
+    assert tag == 0x02  # version INTEGER
+    tag, algs_start, algs_end = _der_read_tlv(der, version_end)
+    assert tag == 0x31  # digestAlgorithms SET OF AlgorithmIdentifier
+    assert algs_end > algs_start
+    signed_data = (
+        der[signed_start:version_end] + b"\x31\x00" + der[algs_end:signed_end]
+    )
+    return _der_encode_tlv(
+        0x30,
+        der[content_start:oid_end]
+        + _der_encode_tlv(0xA0, _der_encode_tlv(0x30, signed_data)),
+    )
+
+
+def _sign_detached_der(content):
+    cert, key = _load_cert_key()
+    sig = (
+        pkcs7.PKCS7SignatureBuilder()
+        .set_data(content)
+        .add_signer(cert, key, hashes.SHA256())
+        .sign(
+            serialization.Encoding.DER,
+            [pkcs7.PKCS7Options.DetachedSignature],
+        )
+    )
+    return cert, sig
+
+
+def _load_der_pkcs7(der):
+    bio = backend._bytes_to_bio(der)
+    p7 = backend._lib.d2i_PKCS7_bio(bio.bio, backend._ffi.NULL)
+    backend.openssl_assert(p7 != backend._ffi.NULL)
+    return backend._ffi.gc(p7, backend._lib.PKCS7_free)
+
+
+def _x509_store(cert):
+    store = backend._lib.X509_STORE_new()
+    backend.openssl_assert(store != backend._ffi.NULL)
+    store = backend._ffi.gc(store, backend._lib.X509_STORE_free)
+    res = backend._lib.X509_STORE_add_cert(store, cert._x509)
+    backend.openssl_assert(res == 1)
+    return store
+
+
+def _socket_is_open(sock):
+    try:
+        sock.getsockname()
+    except OSError:
+        return False
+    return True
+
+
+def _pkcs7_verify_socket_indata(p7, store, content):
+    """
+    Run PKCS7_verify() on a detached signature with a caller-owned indata BIO
+    that is not a memory BIO: a datagram BIO, holding the detached content as
+    a single datagram, that closes its socket when it is freed. Returns the
+    PKCS7_verify() result, the OpenSSL errors it left and whether it freed
+    the caller's indata BIO.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.bind(("127.0.0.1", 0))
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sender.sendto(content, sock.getsockname())
+        finally:
+            sender.close()
+        readable, _, _ = select.select([sock], [], [], 10)
+        assert readable == [sock]
+        # Once the datagram has been read the next read fails, not blocks.
+        sock.setblocking(False)
+        indata = backend._lib.BIO_new_dgram(sock.fileno(), _BIO_CLOSE)
+        backend.openssl_assert(indata != backend._ffi.NULL)
+    except BaseException:
+        sock.close()
+        raise
+    # The BIO owns the socket from here on and closes it in BIO_free().
+    try:
+        res = backend._lib.PKCS7_verify(
+            p7, backend._ffi.NULL, store, indata, backend._ffi.NULL, 0
+        )
+        errors = backend._consume_errors()
+        # A freed indata BIO has closed its socket. The BIO must not be
+        # touched again then: that would be the use-after-free itself.
+        indata_freed = not _socket_is_open(sock)
+        if not indata_freed:
+            backend._lib.BIO_free(indata)
+    finally:
+        sock.detach()
+    return res, errors, indata_freed
+
+
+class TestOpenSSLPKCS7VerifyEmptyDigestAlgorithms(object):
+    """
+    CVE-2026-45447: a PKCS#7 / S/MIME SignedData whose digestAlgorithms field
+    is an empty SET made PKCS7_verify() free the caller's indata BIO, so the
+    caller's later use of that BIO (e.g. BIO_free(indata)) was a
+    use-after-free / double free.
+    """
+
+    def test_verify_genuine_signature_keeps_indata(self):
+        cert, sig = _sign_detached_der(_PKCS7_CONTENT)
+        res, _, indata_freed = _pkcs7_verify_socket_indata(
+            _load_der_pkcs7(sig), _x509_store(cert), _PKCS7_CONTENT
+        )
+        assert res == 1
+        assert not indata_freed
+
+    @pytest.mark.skipif(
+        not _pkcs7_verify_keeps_caller_indata(),
+        reason="Requires OpenSSL with the CVE-2026-45447 fix",
+    )
+    def test_verify_empty_digest_algorithms_keeps_indata(self):
+        cert, sig = _sign_detached_der(_PKCS7_CONTENT)
+        p7 = _load_der_pkcs7(_empty_digest_algorithms(sig))
+        res, errors, indata_freed = _pkcs7_verify_socket_indata(
+            p7, _x509_store(cert), _PKCS7_CONTENT
+        )
+        assert not indata_freed
+        # With no digest algorithm no digest is computed for the signer, so
+        # its signature cannot be verified.
+        assert res == 0
+        assert errors != []
+
+    @pytest.mark.skipif(
+        not _pkcs7_verify_keeps_caller_indata(),
+        reason="Requires OpenSSL with the CVE-2026-45447 fix",
+    )
+    def test_verify_empty_digest_algorithms_empty_mem_indata(self):
+        # PKCS7_verify() uses a memory indata BIO directly, rather than a
+        # read-only copy of it, when it holds no data.
+        cert, sig = _sign_detached_der(_PKCS7_CONTENT)
+        p7 = _load_der_pkcs7(_empty_digest_algorithms(sig))
+        indata = backend._lib.BIO_new(backend._lib.BIO_s_mem())
+        backend.openssl_assert(indata != backend._ffi.NULL)
+        try:
+            res = backend._lib.PKCS7_verify(
+                p7,
+                backend._ffi.NULL,
+                _x509_store(cert),
+                indata,
+                backend._ffi.NULL,
+                0,
+            )
+            errors = backend._consume_errors()
+            assert res == 0
+            assert errors != []
+            # The caller's indata BIO is still live and usable.
+            assert backend._lib.BIO_write(indata, b"still usable", 12) == 12
+            buf = backend._ffi.new("char[]", 12)
+            assert backend._lib.BIO_read(indata, buf, 12) == 12
+            assert backend._ffi.buffer(buf)[:] == b"still usable"
+        finally:
+            assert backend._lib.BIO_free(indata) == 1
